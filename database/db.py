@@ -1,68 +1,52 @@
-import sqlite3
 import json
+import sqlite3
 from contextlib import contextmanager
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
 DB_PATH = Path(__file__).parent / "historique.db"
-CHAMPS_JSON = ("coefficients", "contraintes", "seconds_membres", "solution", "signes")
 
 
 @contextmanager
 def connecter():
-    connexion = sqlite3.connect(DB_PATH)
-    connexion.row_factory = sqlite3.Row
+    cx = sqlite3.connect(DB_PATH)
     try:
-        with connexion:
-            yield connexion
+        with cx:
+            yield cx
     finally:
-        connexion.close()
+        cx.close()
 
 
 def initialiser_base():
     with connecter() as cx:
         cx.execute("""CREATE TABLE IF NOT EXISTS problemes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, date_creation TEXT, sens TEXT,
-            nombre_variables INTEGER, coefficients TEXT, contraintes TEXT,
-            seconds_membres TEXT, solution TEXT, valeur_objectif REAL,
-            statut TEXT, signes TEXT, iterations INTEGER, temps REAL)""")
-        # Mise à niveau d'une ancienne base sans perdre les données
-        existantes = {l["name"] for l in cx.execute("PRAGMA table_info(problemes)")}
-        for nom, type_ in (("signes", "TEXT"), ("iterations", "INTEGER"), ("temps", "REAL")):
-            if nom not in existantes:
-                cx.execute(f"ALTER TABLE problemes ADD COLUMN {nom} {type_}")
+            id INTEGER PRIMARY KEY AUTOINCREMENT, date_creation TEXT, donnees TEXT)""")
 
 
-def enregistrer_probleme(sens, c, A, b, signes, resultat):
+def enregistrer_probleme(donnees):
+    """donnees : problème et résultat (sans l'arbre)."""
+    resume = dict(donnees, r={k: v for k, v in donnees["r"].items() if k not in ("arbre", "utilisation")})
     with connecter() as cx:
-        cx.execute("""INSERT INTO problemes (date_creation, sens, nombre_variables,
-            coefficients, contraintes, seconds_membres, solution, valeur_objectif,
-            statut, signes, iterations, temps) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (datetime.now().strftime("%d/%m/%Y %H:%M"), sens, len(c), json.dumps(c),
-             json.dumps(A), json.dumps(b), json.dumps(resultat["solution"]),
-             resultat["objectif"], resultat["statut"],
-             json.dumps(signes, ensure_ascii=False),
-             resultat["iterations"], resultat["temps"]))
+        cx.execute("INSERT INTO problemes (date_creation, donnees) VALUES (?, ?)",
+                   (datetime.now().strftime("%d/%m/%Y %H:%M"), json.dumps(resume)))
 
 
-def _convertir(ligne):
-    p = dict(ligne)
-    for champ in CHAMPS_JSON:
-        p[champ] = json.loads(p[champ]) if p[champ] else None
-    if not p["signes"]:
-        p["signes"] = ["≤"] * len(p["seconds_membres"])
-    return p
-
-
-def obtenir_historique():
+def obtenir_historique(limite=10, debut=0):
     with connecter() as cx:
-        return [_convertir(l) for l in cx.execute("SELECT * FROM problemes ORDER BY id DESC")]
+        lignes = cx.execute("SELECT * FROM problemes ORDER BY id DESC LIMIT ? OFFSET ?",
+                            (limite, debut)).fetchall()
+    return [dict(json.loads(d), id=i, date=date) for i, date, d in lignes]
+
+
+def compter():
+    with connecter() as cx:
+        return cx.execute("SELECT COUNT(*) FROM problemes").fetchone()[0]
 
 
 def obtenir_probleme(identifiant):
     with connecter() as cx:
-        ligne = cx.execute("SELECT * FROM problemes WHERE id = ?", (identifiant,)).fetchone()
-    return _convertir(ligne) if ligne else None
+        ligne = cx.execute("SELECT donnees FROM problemes WHERE id = ?", (identifiant,)).fetchone()
+    return json.loads(ligne[0]) if ligne else None
 
 
 def supprimer_probleme(identifiant):

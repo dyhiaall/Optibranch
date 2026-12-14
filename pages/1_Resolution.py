@@ -1,14 +1,16 @@
 import numpy as np
 import pandas as pd
+import time
+
 import matplotlib.pyplot as plt
 import streamlit as st
 
-from Core.simplexe import simplex
+from Core.branch_and_bound import branch_and_bound
 from database.db import enregistrer_probleme, obtenir_probleme
 from i18n import LANGUES, tr, duree, nombre
 from importation import MAX_TAILLE, lire_fichier, modele_excel, MODELE_TEXTE
 from rapport.pdf import generer_rapport_pdf
-from visualisation.graphique import creer_graphique
+from visualisation.arbre import dessiner_arbre, MAX_DESSIN
 
 SYMBOLES = {"<=": "≤", ">=": "≥", "=": "=", "≤": "≤", "≥": "≥"}
 etat = st.session_state
@@ -45,8 +47,9 @@ identifiant = etat.pop("a_recharger", None)
 if identifiant is not None:
     p = obtenir_probleme(identifiant)
     if p:
-        charger(p["coefficients"], p["contraintes"], p["seconds_membres"], p["signes"])
+        charger(p["c"], p["A"], p["b"], p["signes"])
         etat.sens = p["sens"]
+        etat.type_var, etat.choisies = p["type_var"], p["choisies"]
 
 st.title(tr("resolution"))
 
@@ -56,8 +59,8 @@ with st.expander(tr("format_aide")):
     st.markdown(tr("format_texte"))
     st.code(MODELE_TEXTE, language=None)
     m1, m2 = st.columns(2)
-    m1.download_button(tr("modele_excel"), modele_excel(), "modele_optisolve.xlsx", width="stretch")
-    m2.download_button(tr("modele_txt"), MODELE_TEXTE, "modele_optisolve.txt", width="stretch")
+    m1.download_button(tr("modele_excel"), modele_excel(), "modele_optibranch.xlsx", width="stretch")
+    m2.download_button(tr("modele_txt"), MODELE_TEXTE, "modele_optibranch.txt", width="stretch")
 
 if fichier is not None and etat.get("fichier_lu") != fichier.file_id:
     try:
@@ -105,6 +108,27 @@ if df.shape != (m, n + 2):
 etat.sens = etat.get("sens", "Maximisation")
 sens = st.radio(tr("sens"), ["Maximisation", "Minimisation"], horizontal=True, key="sens",
                 format_func=lambda s, l=etat.langue: tr("max" if s == "Maximisation" else "min", l))
+types = ["entieres", "binaires", "mixte"]
+etat.type_var = etat.get("type_var", "entieres")
+type_var = st.radio(tr("type_variables"), types, horizontal=True, key="type_var",
+                    format_func=lambda v, l=etat.langue: tr(v, l))
+choisies = []
+if type_var == "mixte":
+    etat.choisies = [j for j in etat.get("choisies", []) if j < n]
+    choisies = st.multiselect(tr("choisir_entieres"), list(range(n)), key="choisies",
+                              format_func=lambda j: f"x{j+1}")
+with st.expander(tr("parametres")):
+    etat.strategie = etat.get("strategie", "meilleur")
+    strategie = st.radio(tr("strategie"), ["meilleur", "profondeur"], key="strategie",
+                         format_func=lambda v, l=etat.langue: tr(v, l))
+    etat.regle = etat.get("regle", "auto")
+    regle = st.radio(tr("regle"), ["auto", "cours", "fractionnaire"], key="regle",
+                     format_func=lambda v, l=etat.langue: tr({"auto": "regle_auto", "cours": "cours",
+                                                              "fractionnaire": "fractionnaire_regle"}[v], l))
+    st.caption(tr("regle_aide"))
+    p1, p2 = st.columns(2)
+    max_noeuds = p1.number_input(tr("max_noeuds"), 3, 1000000, 10000, step=1000)
+    temps_max = p2.number_input(tr("temps_max"), 1, 3600, 60)
 st.header(tr("saisie"))
 st.caption(tr("aide_saisie"))
 
@@ -132,87 +156,104 @@ if lancer:
         A = df_saisi.iloc[:, :n].astype(float).values.tolist()
         b = df_saisi["rhs"].astype(float).tolist()
         signes = df_saisi["signe"].tolist()
+        entieres = choisies if type_var == "mixte" else None
+        binaires = list(range(n)) if type_var == "binaires" else []
         with st.spinner(tr("calcul")):
-            r = simplex(c, A, b, signes, sens)
-        etat.resultat = dict(r=r, c=c, A=A, b=b, signes=signes, sens=sens)
+            r = branch_and_bound(c, A, b, signes, sens, entieres, binaires,
+                                 strategie, int(max_noeuds), float(temps_max),
+                                 ("cours" if n <= 8 else "fractionnaire") if regle == "auto" else regle)
+        etat.resultat = dict(r=r, c=c, A=A, b=b, signes=signes, sens=sens,
+                             type_var=type_var, choisies=choisies)
         etat.pop("pdf", None)
-        if r["statut"] == "optimal":
-            enregistrer_probleme(sens, c, A, b, signes, r)
+        if r["solution"] is not None:
+            enregistrer_probleme(etat.resultat)
         st.rerun()
 
 df, obj = etat.donnees
 export = df.copy()
 export.loc["Z"] = list(obj.iloc[0]) + ["=", 0.0]
-st.download_button(tr("modele"), export.to_csv(index=False), "optisolve.csv", "text/csv")
+st.download_button(tr("modele"), export.to_csv(index=False), "optibranch.csv", "text/csv")
 
 # ---------------- Résultats ----------------
 if "resultat" not in etat:
     st.stop()
 d = etat.resultat
-r, c, A, b, signes = d["r"], d["c"], d["A"], d["b"], d["signes"]
+r, c, b, signes = d["r"], d["c"], d["b"], d["signes"]
 st.divider()
 st.header(tr("resultats"))
-(st.success if r["statut"] == "optimal" else st.error)(tr(r["statut"]))
-st.info(tr("resolu_en").format(n=r["iterations"], t=duree(r["temps"])))
+affichage = {"optimal": st.success, "limite": st.warning, "limite_sans_solution": st.warning}
+affichage.get(r["statut"], st.error)(tr(r["statut"]))
+st.info(tr("resolu_en").format(k=r["noeuds"], n=r["iterations"], t=duree(r["temps"])))
 
 k1, k2, k3 = st.columns(3)
-k1.metric(tr("iterations"), r["iterations"])
-k2.metric(tr("temps"), duree(r["temps"]))
-k3.metric(tr("valeur_z"), nombre(r["objectif"]) if r["statut"] == "optimal" else "—")
+k1.metric(tr("noeuds"), r["noeuds"])
+k2.metric(tr("iterations"), r["iterations"])
+k3.metric(tr("temps"), duree(r["temps"]))
+k4, k5, k6 = st.columns(3)
+k4.metric(tr("valeur_z"), "—" if r["objectif"] is None else nombre(r["objectif"]))
+k5.metric(tr("relaxation"), "—" if r["relaxation"] is None else nombre(r["relaxation"]))
+k6.metric(tr("ecart"), "—" if r["ecart"] is None else f"{r['ecart']:.2f} %")
 
-graphe = r["statut"] == "optimal" and len(c) == 2 and len(b) <= 15
-
-
-def figure(langue):
-    return creer_graphique(A, b, c, r["solution"], r["objectif"], signes, langue)
-
-
-if r["statut"] == "optimal":
+if r["solution"] is not None:
     sol = pd.DataFrame({tr("variable"): [f"x{j+1}" for j in range(len(c))],
                         tr("valeur"): r["solution"]})
     if st.checkbox(tr("non_nulles"), value=len(c) > 20):
         sol = sol[sol[tr("valeur")].abs() > 1e-9]
     st.dataframe(sol, hide_index=True, width="stretch")
-
     st.subheader(tr("analyse"))
-    analyse = {tr("contrainte"): [f"C{i+1}" for i in range(len(b))],
-               tr("utilise"): r["utilisation"], tr("signe"): signes,
-               tr("second_membre"): b,
-               tr("marge"): [abs(x - y) for x, y in zip(b, r["utilisation"])]}
-    if r["prix_marginaux"] is not None:
-        analyse[tr("prix")] = r["prix_marginaux"]
-    st.dataframe(pd.DataFrame(analyse), hide_index=True, width="stretch")
+    st.dataframe(pd.DataFrame({
+        tr("contrainte"): [f"C{i+1}" for i in range(len(b))],
+        tr("utilise"): r["utilisation"], tr("signe"): signes, tr("second_membre"): b,
+        tr("marge"): [abs(x - y) for x, y in zip(b, r["utilisation"])]}),
+        hide_index=True, width="stretch")
 
-    if graphe:
-        st.subheader(tr("graphique"))
-        f = figure(etat.langue)
-        st.pyplot(f)
+st.subheader(tr("arbre"))
+if r["noeuds"] > len(r["arbre"]):
+    st.caption(tr("arbre_limite"))
+noeuds_dessin = r["arbre"][:MAX_DESSIN]
+if r["noeuds"] > len(noeuds_dessin):
+    st.caption(tr("arbre_coupe").format(n=len(noeuds_dessin)))
+if noeuds_dessin:
+    # Animation : le curseur choisit l'étape, le bouton lance la lecture automatique
+    dernier = noeuds_dessin[-1]["id"]
+    a1, a2 = st.columns([3, 2])
+    if dernier > 0:
+        etape = a1.slider(tr("etape"), 0, dernier, dernier, key=f"etape_{id(r)}")
+        pause = a2.select_slider(tr("pause"), [0.3, 0.6, 1.0, 1.5, 2.0], value=1.0)
+        lecture = st.button(tr("lecture"), key="lecture")
+    else:
+        etape, lecture, pause = 0, False, 0
+    image = st.empty()
+
+    def montrer(k):
+        f = dessiner_arbre(noeuds_dessin, etat.langue, r, d["sens"], k)
+        image.pyplot(f)
         plt.close(f)
 
-if r["historique"]:
-    with st.expander(tr("tableaux")):
-        if r["historique_tronque"]:
-            st.caption(tr("tronque"))
-        for k, e in enumerate(r["historique"], 1):
-            st.markdown(f"**{tr('tableau')} {k}** (Phase {e['phase']})")
-            if e["variable_entrante"]:
-                st.write(f"{tr('entrante')} : {e['variable_entrante']} | {tr('sortante')} : {e['variable_sortante']}")
-            t = pd.DataFrame(e["tableau"], columns=e["noms_colonnes"] + ["RHS"])
-            t.insert(0, tr("base"), [e["noms_colonnes"][i] for i in e["base"]] + ["Z"])
-            st.dataframe(t, hide_index=True, width="stretch")
-elif r["historique_tronque"]:
-    st.caption(tr("tronque"))
+    if lecture:
+        for k in range(dernier + 1):
+            montrer(k)
+            time.sleep(pause)
+    montrer(etape)
+    courant = noeuds_dessin[etape]
+    st.caption(f"{tr('noeud_k').format(k=courant['id'])} : {courant['branche'] or tr('racine')}"
+               f" | Z = {'—' if courant['z'] is None else nombre(courant['z'])} | {tr('e_' + courant['etat'])}")
+st.dataframe(pd.DataFrame([{
+    tr("noeud"): x["id"], tr("parent"): "—" if x["parent"] is None else str(x["parent"]),
+    tr("branche"): x["branche"] or "—", "Z": "—" if x["z"] is None else nombre(x["z"]),
+    tr("solution_lp"): "—" if x["x"] is None else ", ".join(f"x{j+1}={nombre(v)}" for j, v in enumerate(x["x"][:6])) + (" …" if len(x["x"]) > 6 else ""),
+    tr("etat"): tr("e_" + x["etat"])} for x in r["arbre"]]), hide_index=True, width="stretch")
 
 # ---------------- PDF ----------------
 st.divider()
 st.header(tr("rapport"))
 langue_pdf = st.selectbox(tr("langue_pdf"), list(LANGUES), format_func=LANGUES.get,
                           index=list(LANGUES).index(etat.langue))
-if st.button(tr("preparer"), key="preparer", width="stretch"):
-    f = figure(langue_pdf) if graphe else None
+if st.button(tr("preparer"), key="preparer"):
+    f = dessiner_arbre(r["arbre"][:MAX_DESSIN], langue_pdf, r, d["sens"]) if r["arbre"] else None
     etat.pdf = (langue_pdf, generer_rapport_pdf(d, langue_pdf, f))
     if f is not None:
         plt.close(f)
 if "pdf" in etat and etat.pdf[0] == langue_pdf:
-    st.download_button(tr("telecharger"), etat.pdf[1], f"OptiSolve_{langue_pdf}.pdf",
-                       "application/pdf", type="primary", width="stretch")
+    st.download_button(tr("telecharger"), etat.pdf[1], f"OptiBranch_{langue_pdf}.pdf",
+                       "application/pdf")
