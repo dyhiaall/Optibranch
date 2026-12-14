@@ -52,23 +52,18 @@ def generer_rapport_pdf(d, langue, figure=None):
         return " + ".join(termes).replace("+ -", "- ") or "0"
 
     sens = t("max" if d["sens"] == "Maximisation" else "min")
-    e = [P("OptiBranch - " + t("titre_pdf"), titre),
+    e = [P("OptiSolve - " + t("titre_pdf"), titre),
          champ("date", f"{datetime.now():%d/%m/%Y %H:%M}"),
          champ("sens", sens),
          champ("nb_variables", len(c)),
          champ("nb_contraintes", len(b)),
-         champ("type_variables", t(d["type_var"])),
          P(t("resultats"), section),
          champ("statut", t(r["statut"])),
-         P(t("resolu_en").format(k=r["noeuds"], n=r["iterations"], t=duree(r["temps"]))),
+         P(t("resolu_en").format(n=r["iterations"], t=duree(r["temps"]))),
          Spacer(1, 6),
-         table([[t("noeuds"), t("iterations"), t("temps"), t("valeur_z")],
-                [r["noeuds"], r["iterations"], duree(r["temps"]),
-                 "-" if r["objectif"] is None else nombre(r["objectif"])]]),
-         champ("relaxation", "-" if r["relaxation"] is None else nombre(r["relaxation"])),
-         champ("ecart", "-" if r["ecart"] is None else f"{r['ecart']:.2f} %")]
-    if d["type_var"] == "mixte":
-        e.append(champ("choisir_entieres", ", ".join(f"x{j+1}" for j in d["choisies"]) or "-"))
+         table([[t("iterations"), t("temps"), t("valeur_z")],
+                [r["iterations"], duree(r["temps"]),
+                 nombre(r["objectif"]) if r["statut"] == "optimal" else "-"]], taille=10)]
 
     e += [P(t("objectif"), section), P(f"Z = {expression(c)}"), P(t("contraintes"), section)]
     if len(c) * len(b) > 10000:
@@ -77,7 +72,7 @@ def generer_rapport_pdf(d, langue, figure=None):
         for i, (ligne, s, v) in enumerate(zip(A, signes, b)):
             e.append(P(f"C{i+1} : {expression(ligne)} {s} {nombre(v)}"))
 
-    if r["solution"] is not None:
+    if r["statut"] == "optimal":
         grand = len(c) > 40
         e.append(P(t("valeur"), section))
         if grand:
@@ -85,32 +80,47 @@ def generer_rapport_pdf(d, langue, figure=None):
         valeurs = [[f"x{j+1}", nombre(v)] for j, v in enumerate(r["solution"])
                    if not grand or abs(v) > 1e-9]
         e.append(table([[t("variable"), t("valeur")]] + valeurs))
-        e.append(P(t("analyse"), section))
-        e.append(table([[t("contrainte"), t("utilise"), t("second_membre"), t("marge")]]
-                       + [[f"C{i+1}", nombre(u), nombre(v), nombre(abs(v - u))]
-                          for i, (u, v) in enumerate(zip(r["utilisation"], b))]))
 
-    e.append(P(t("arbre"), section))
-    if r["noeuds"] > len(r["arbre"]):
-        e.append(P(t("arbre_limite")))
-    if r["noeuds"] > 31:
-        e.append(P(t("arbre_coupe").format(n=31)))
+        e.append(P(t("analyse"), section))
+        duales = r["prix_marginaux"]
+        entete = [t("contrainte"), t("utilise"), t("second_membre"), t("marge")]
+        if duales is not None:
+            entete.append(t("prix"))
+        lignes = [entete]
+        for i, (u, v) in enumerate(zip(r["utilisation"], b)):
+            lignes.append([f"C{i+1}", nombre(u), nombre(v), nombre(abs(v - u))]
+                          + ([nombre(duales[i])] if duales is not None else []))
+        e.append(table(lignes))
+
+    lisibles = [(k, h) for k, h in enumerate(r["historique"], 1) if len(h["noms_colonnes"]) <= 12]
+    if r["historique"] or r["historique_tronque"]:
+        e.append(P(t("tableaux"), section))
+        if r["historique_tronque"] or len(lisibles) < len(r["historique"]):
+            e.append(P(t("tronque")))
+    for k, h in lisibles:
+        noms = h["noms_colonnes"]
+        e.append(P(f"{t('tableau')} {k}"))
+        if h["variable_entrante"]:
+            e.append(champ("entrante", h["variable_entrante"]))
+            e.append(champ("sortante", h["variable_sortante"]))
+        lignes = [[t("base")] + noms + ["RHS"]]
+        for i, ligne in enumerate(h["tableau"]):
+            nom = noms[h["base"][i]] if i < len(h["base"]) else "Z"
+            lignes.append([nom] + [nombre(v) for v in ligne])
+        e += [table(lignes, taille=6), Spacer(1, 8)]
+
     if figure is not None:
         image = BytesIO()
-        figure.savefig(image, format="png", dpi=160, bbox_inches="tight")
+        figure.savefig(image, format="png", dpi=160)
         image.seek(0)
-        e.append(Image(image, width=LARGEUR, height=16 * cm, kind="proportional"))
-    e.append(table([[t("noeud"), t("parent"), t("branche"), "Z", t("etat")]]
-                   + [[x["id"], "-" if x["parent"] is None else x["parent"], x["branche"] or "-",
-                       "-" if x["z"] is None else nombre(x["z"]), t("e_" + x["etat"])]
-                      for x in r["arbre"]]))
+        e += [P(t("graphique"), section), Image(image, width=16 * cm, height=10.67 * cm)]
 
     def pied(canvas, doc):
         canvas.setFont("Helvetica", 8)
-        canvas.drawString(1.5 * cm, 0.8 * cm, "OptiBranch")
+        canvas.drawString(1.5 * cm, 0.8 * cm, "OptiSolve")
         canvas.drawRightString(A4[0] - 1.5 * cm, 0.8 * cm, str(doc.page))
 
     tampon = BytesIO()
     SimpleDocTemplate(tampon, pagesize=A4, leftMargin=1.5 * cm, rightMargin=1.5 * cm,
-                      title="OptiBranch").build(e, onFirstPage=pied, onLaterPages=pied)
+                      title="OptiSolve").build(e, onFirstPage=pied, onLaterPages=pied)
     return tampon.getvalue()

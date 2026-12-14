@@ -1,7 +1,7 @@
 import streamlit as st
 from i18n import tr
 
-st.title("OptiBranch")
+st.title("OptiSolve")
 st.subheader(tr("slogan"))
 st.divider()
 
